@@ -155,6 +155,50 @@ instead. Each row needs values only, not a fork:
 | Image policy | `image.digest`, `imagePullSecrets` | Admission policies that verify digests or signatures |
 | Anything else | `extraObjects` (rendered with `tpl`), `helm --post-renderer` | Raw manifests, Kustomize patches |
 
+## Many agents on one cluster
+
+Install one release per agent, each in its own namespace. The release name can
+be `hermes-agent` in every namespace: all objects are namespaced, so nothing
+collides. Keep the settings every agent shares in one values file and pass a
+small per-agent file after it:
+
+```yaml
+# alice.yaml
+publicUrl: https://alice.agents.example.com
+ingress:
+  host: alice.agents.example.com
+  tlsSecretName: alice-agent-tls
+agent:
+  config:
+    SLACK_ALLOWED_USERS: U0123456789
+```
+
+Each agent needs its own:
+
+- Slack app. Two gateways on one app answer every message twice.
+- `/data` volume. It holds the wallet, which is also the key behind the agent's identity.
+- egress CA and token seed (`EGRESS_CA_CERT`, `EGRESS_CA_KEY`, `EGRESS_TOKEN_SEED`).
+- `PUBLIC_URL`. The `did:web` identity derives from it.
+
+`extraObjects` are rendered with `tpl`, so the shared file can name each
+agent's secrets after its namespace, for example an `ExternalSecret` whose
+remote key is `"{{ .Release.Namespace }}-secrets"`. A provider key that all
+agents share can live in one entry of your secret manager and be merged into
+each agent's egress Secret there, for example a second `dataFrom` entry in the
+same `ExternalSecret`.
+
+Agents call each other through their public URLs, as on Railway. With
+`networkPolicy.enabled`, that traffic leaves through the public internet rule,
+so you need no extra rules between namespaces. If the public URLs resolve to a
+private load balancer address, `privateCidrs` blocks it: allow it with
+`extraAgentEgress` and, with the egress proxy on, `extraEgressProxyEgress`.
+
+Inbound A2A calls are authorized by `TRUSTED_DIDS`, a comma-separated list of
+peer DIDs (`did:web:alice.agents.example.com`). An empty list denies every
+external caller. An agent's own DID in the list does no harm, so one list of
+all agents can go in the shared file's `agent.config`. Adding an agent then
+changes every agent's ConfigMap, which restarts every agent.
+
 ## Moving from Railway
 
 1. Copy `/data` from the Railway service (for example `tar` over `railway ssh`) into the PVC. One way is to install with `persistence.existingClaim` pointing at a PVC you've restored. The wallet keystore under `/data/.hermes/.radius-cli` is the agent's on-chain identity, so copy it intact. Files owned by root are fine: `fsGroupChangePolicy: OnRootMismatch` hands them to gid 10001 on first mount, where the storage driver supports `fsGroup`. Otherwise `chown -R 10001:10001` them before mounting.

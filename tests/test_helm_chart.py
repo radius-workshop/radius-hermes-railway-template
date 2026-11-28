@@ -166,6 +166,21 @@ class HelmChartTests(unittest.TestCase):
         self.assertIn("iam.gke.io/gcp-service-account", sa["metadata"]["annotations"])
         find(docs, "ConfigMap", "t-extra")
 
+    def test_extra_objects_can_use_the_release_namespace(self):
+        # One release per agent namespace: a shared values file names each agent's secrets this way.
+        objects = [
+            {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "map-form"},
+             "data": {"key": "{{ .Release.Namespace }}-secrets"}},
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: string-form\n"
+            "data:\n  key: {{ .Release.Namespace }}-secrets\n",
+        ]
+        for namespace in ("agent-a", "agent-b"):
+            docs = render("--namespace", namespace, "--set", "agent.existingSecret=a",
+                          "--set-json", f"extraObjects={json.dumps(objects)}")
+            for name in ("map-form", "string-form"):
+                with self.subTest(namespace=namespace, form=name):
+                    self.assertEqual(find(docs, "ConfigMap", name)["data"]["key"], f"{namespace}-secrets")
+
     def test_existing_claim_and_no_persistence(self):
         sts = find(render("--set", "agent.existingSecret=a", "--set", "persistence.existingClaim=railway-data"),
                    "StatefulSet")
