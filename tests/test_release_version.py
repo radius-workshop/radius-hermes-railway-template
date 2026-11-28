@@ -1,5 +1,7 @@
+import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -31,6 +33,19 @@ class ReleaseVersionTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"release tag must be v{VERSION}", result.stderr)
+
+    def test_release_validation_checks_chart_versions(self):
+        validate = [sys.executable, str(ROOT / "scripts/validate_release.py")]
+        self.assertEqual(subprocess.run(validate, capture_output=True, text=True).returncode, 0)
+        chart = (ROOT / "deploy/helm/hermes-agent/Chart.yaml").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            for key in ("version", "appVersion"):
+                with self.subTest(key=key):
+                    bad = Path(tmp) / "Chart.yaml"
+                    bad.write_text(re.sub(rf"^{key}:.*$", f'{key}: "999.0.0"', chart, flags=re.MULTILINE))
+                    result = subprocess.run([*validate, "--chart", str(bad)], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"Chart.yaml {key} must be {VERSION}", result.stderr)
 
 
 if __name__ == "__main__":
