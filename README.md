@@ -188,13 +188,22 @@ uses core Kubernetes objects only. Pods run as uid 10001 with a read-only root
 filesystem and pass the `restricted` Pod Security Standard. Credentials come
 from a Secret you provide, so any secret manager works.
 
+Each release publishes the image to
+`ghcr.io/radius-workshop/radius-hermes-railway-template:<version>` and the chart
+to `oci://ghcr.io/radius-workshop/charts/hermes-agent`. The chart's default
+image is the release with the same version, so installing needs no build:
+
 ```sh
 kubectl create secret generic hermes-agent \
   --from-literal=OPENROUTER_API_KEY=... --from-literal=TELEGRAM_BOT_TOKEN=...
-helm install hermes deploy/helm/hermes-agent -f deploy/helm/hermes-agent/examples/minimal.yaml \
-  --set image.repository=<registry>/radius-hermes --set image.tag=<tag>
+helm install hermes oci://ghcr.io/radius-workshop/charts/hermes-agent --version <version> \
+  --set agent.existingSecret=hermes-agent \
+  --set-string agent.config.TELEGRAM_ALLOWED_USERS=123456789
 ```
 
+`<version>` is a release without the `v`, for example `0.2.0`. To try local
+changes, install `deploy/helm/hermes-agent` with an image you built; the
+[chart README](deploy/helm/hermes-agent/README.md#quick-start) shows how.
 `scripts/test_helm_chart.sh` installs the chart on a local kind cluster and
 checks it end to end.
 
