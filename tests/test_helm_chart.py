@@ -3,12 +3,15 @@
 Skipped when helm is not installed. scripts/test_helm_chart.sh installs the chart
 on a real cluster.
 """
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import unittest
 
 import yaml
+
+from scripts.agent_server.version import VERSION
 
 CHART = Path(__file__).resolve().parents[1] / "deploy" / "helm" / "hermes-agent"
 HELM = shutil.which("helm")
@@ -53,6 +56,12 @@ class HelmChartTests(unittest.TestCase):
     def test_minimal_install_is_core_kubernetes_only(self):
         docs = render("--set", "agent.existingSecret=s")
         self.assertEqual(kinds(docs), ["ConfigMap", "Pod", "Service", "ServiceAccount", "StatefulSet"])
+
+    def test_default_image_is_the_release_image(self):
+        # .github/workflows/release.yml publishes this repository and tag.
+        sts = find(render("--set", "agent.existingSecret=s"), "StatefulSet")
+        image = sts["spec"]["template"]["spec"]["containers"][0]["image"]
+        self.assertEqual(image, f"ghcr.io/radius-workshop/radius-hermes-railway-template:{VERSION}")
 
     def test_agent_pod_is_hardened(self):
         sts = find(render("--set", "agent.existingSecret=s"), "StatefulSet")
@@ -129,6 +138,19 @@ class HelmChartTests(unittest.TestCase):
         self.assertEqual(internet["cidr"], "0.0.0.0/0")
         self.assertIn("169.254.0.0/16", internet["except"])
 
+    def test_extra_egress_rules_reach_both_policies(self):
+        # README.md uses these hooks to allow NodeLocal DNSCache.
+        rule = {"to": [{"ipBlock": {"cidr": "169.254.20.10/32"}}],
+                "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}
+        docs = render("--set", "agent.existingSecret=a", "--set", "egress.enabled=true",
+                      "--set", "egress.existingSecret=e", "--set", "egress.secrets={OPENROUTER_API_KEY}",
+                      "--set", "networkPolicy.enabled=true",
+                      "--set-json", f"networkPolicy.extraAgentEgress=[{json.dumps(rule)}]",
+                      "--set-json", f"networkPolicy.extraEgressProxyEgress=[{json.dumps(rule)}]")
+        for name in ("t-hermes-agent", "t-hermes-agent-egress"):
+            with self.subTest(policy=name):
+                self.assertEqual(find(docs, "NetworkPolicy", name)["spec"]["egress"][-1], rule)
+
     def test_hooks_for_later_integrations(self):
         docs = render(
             "--set", "agent.existingSecret=a",
@@ -143,6 +165,21 @@ class HelmChartTests(unittest.TestCase):
         sa = find(docs, "ServiceAccount")
         self.assertIn("iam.gke.io/gcp-service-account", sa["metadata"]["annotations"])
         find(docs, "ConfigMap", "t-extra")
+
+    def test_extra_objects_can_use_the_release_namespace(self):
+        # One release per agent namespace: a shared values file names each agent's secrets this way.
+        objects = [
+            {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "map-form"},
+             "data": {"key": "{{ .Release.Namespace }}-secrets"}},
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: string-form\n"
+            "data:\n  key: {{ .Release.Namespace }}-secrets\n",
+        ]
+        for namespace in ("agent-a", "agent-b"):
+            docs = render("--namespace", namespace, "--set", "agent.existingSecret=a",
+                          "--set-json", f"extraObjects={json.dumps(objects)}")
+            for name in ("map-form", "string-form"):
+                with self.subTest(namespace=namespace, form=name):
+                    self.assertEqual(find(docs, "ConfigMap", name)["data"]["key"], f"{namespace}-secrets")
 
     def test_existing_claim_and_no_persistence(self):
         sts = find(render("--set", "agent.existingSecret=a", "--set", "persistence.existingClaim=railway-data"),

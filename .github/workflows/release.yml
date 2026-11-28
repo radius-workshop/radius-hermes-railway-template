@@ -17,11 +17,22 @@ concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+# Every publish step skips what a previous run already published, so a failed run
+# can be retried through workflow_dispatch with the same tag.
+env:
+  CHART_REPOSITORY: oci://ghcr.io/radius-workshop/charts
+  CHART_DIR: deploy/helm/hermes-agent
+  # Errors that mean "not published yet" when inspecting GHCR. A missing package can
+  # answer denied or unauthorized, not only not found. Anything else fails the job,
+  # so a network error never leads to overwriting a published version.
+  NOT_PUBLISHED: "manifest unknown|name unknown|not found|denied|unauthorized|403|404"
+
 jobs:
   validate:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,7 +46,12 @@ jobs:
           python scripts/validate_release.py --tag "$RELEASE_TAG"
           test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "refs/tags/$RELEASE_TAG")"
           git merge-base --is-ancestor HEAD origin/main
+          if [[ "$RELEASE_TAG" == *+* ]]; then
+            echo "::error::Build metadata (+...) can't be part of a container image tag."
+            exit 1
+          fi
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
 
   checks:
     needs: validate
@@ -47,9 +63,124 @@ jobs:
     with:
       ref: ${{ needs.validate.outputs.tag }}
 
-  publish:
+  # Pre-releases (versions with a "-") are published too. Consumers that follow
+  # a semver range skip them unless they ask for pre-releases.
+  image:
     runs-on: ubuntu-latest
     needs: [validate, checks]
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/radius-workshop/radius-hermes-railway-template:${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+      - name: Resolve source revision
+        id: source
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Check whether the image is already published
+        id: existing
+        run: |
+          if out=$(docker manifest inspect "$IMAGE" 2>&1); then
+            echo "$IMAGE is already published; not rebuilding it."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif grep -qiE "$NOT_PUBLISHED" <<< "$out"; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$out" >&2
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@v3
+        if: steps.existing.outputs.published == 'false'
+      - name: Build image
+        if: steps.existing.outputs.published == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}
+          build-args: VCS_REF=${{ steps.source.outputs.revision }}
+          cache-from: type=gha
+      - name: Check the image that will be published
+        if: steps.existing.outputs.published == 'false'
+        run: docker run --rm --entrypoint python -e HERMES_HOME=/tmp/hermes -e PUBLIC_URL=https://agent.example.com "$IMAGE" /app/scripts/smoke_image.py
+      - name: Push image
+        if: steps.existing.outputs.published == 'false'
+        run: docker push "$IMAGE"
+      - name: Pull the published image
+        if: steps.existing.outputs.published == 'true'
+        run: docker pull "$IMAGE"
+      - name: Record the published image's build manifest and digest
+        run: |
+          docker run --rm --entrypoint cat "$IMAGE" /app/build-info.json > build-info.json
+          echo "Image: \`$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")\` (tag \`$IMAGE\`)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: published-build-info
+          path: build-info.json
+
+  chart:
+    runs-on: ubuntu-latest
+    needs: [validate, checks]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.2
+      # validate_release.py checks this too, but tags made before it did are released
+      # with their own copy of it.
+      - name: Check that the chart's versions match the release
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          helm show chart "$CHART_DIR" > chart.yaml
+          for key in version appVersion; do
+            value=$(awk -v key="$key:" '$1 == key { gsub(/["'\'']/, "", $2); print $2 }' chart.yaml)
+            if [[ "$value" != "$VERSION" ]]; then
+              echo "::error::Chart $key is '$value'; the release is $VERSION."
+              exit 1
+            fi
+          done
+      - name: Log in to GHCR
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ github.token }}
+        run: helm registry login ghcr.io --username "$ACTOR" --password-stdin <<< "$TOKEN"
+      - name: Publish the chart unless it is already published
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          chart="$CHART_REPOSITORY/hermes-agent"
+          if out=$(helm show chart "$chart" --version "$VERSION" 2>&1); then
+            echo "$chart $VERSION is already published; not pushing it again."
+          elif grep -qiE "$NOT_PUBLISHED" <<< "$out"; then
+            helm package "$CHART_DIR" --destination dist
+            helm push "dist/hermes-agent-$VERSION.tgz" "$CHART_REPOSITORY"
+          else
+            echo "$out" >&2
+            exit 1
+          fi
+          echo "Chart: \`$chart\` version \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # Runs after the image and chart exist, so a release is never announced before them.
+  publish:
+    runs-on: ubuntu-latest
+    needs: [validate, image, chart]
     permissions:
       contents: write
     steps:
@@ -58,7 +189,7 @@ jobs:
           ref: ${{ needs.validate.outputs.tag }}
       - uses: actions/download-artifact@v4
         with:
-          name: build-info
+          name: published-build-info
           path: release-artifacts
       - name: Publish verified GitHub Release
         env:

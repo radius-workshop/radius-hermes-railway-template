@@ -11,7 +11,10 @@ During `0.x`, document incompatible changes in the release notes.
 ## Prepare a release
 
 1. Merge the intended changes and ensure CI passes on `main`.
-2. Update `VERSION` and `RELEASE_NOTES.md` together in a release PR.
+2. Update `VERSION`, `version` and `appVersion` in
+   `deploy/helm/hermes-agent/Chart.yaml`, and `RELEASE_NOTES.md` together in a
+   release PR. `scripts/validate_release.py` fails when the chart's versions
+   differ from `VERSION`.
 3. Validate locally with Python 3.11:
 
    ```sh
@@ -34,9 +37,32 @@ During `0.x`, document incompatible changes in the release notes.
 
 The Release workflow verifies tag/version agreement and that the tagged commit
 belongs to `main`, runs the test suite, builds and checks the container, then
-publishes a GitHub Release with the build manifest attached. A failed run can be
-retried through the workflow's manual trigger using the existing tag. Never move
-a published tag; fix the problem in a new version.
+publishes:
+
+- the image, linux/amd64 only, as
+  `ghcr.io/radius-workshop/radius-hermes-railway-template:<version>`. It is
+  built again from the tag and checked with `scripts/smoke_image.py` before the
+  push. There is no `latest` tag.
+- the chart, as `oci://ghcr.io/radius-workshop/charts/hermes-agent` version
+  `<version>`. Its default image tag is the image above.
+- a GitHub Release with the published image's build manifest attached, after
+  the image and chart exist.
+
+`<version>` is the tag without the `v`. Pre-releases (`v0.3.0-rc.1`) are
+published the same way; semver ranges skip them unless they ask for
+pre-releases. Tags with build metadata (`+...`) fail, because an image tag
+can't contain `+`. The job summary shows the image digest.
+
+A failed run can be retried through the workflow's manual trigger using the
+existing tag. The retry skips an image, chart or GitHub Release that is already
+published, and never replaces it. Never move a published tag; fix the problem in
+a new version.
+
+The workflow pushes with the run's `GITHUB_TOKEN`. GitHub may create a new
+package as private. After the first release that creates each package, an org
+owner makes the `radius-hermes-railway-template` and `charts/hermes-agent`
+packages public once, in the package's settings (the org's Packages tab), so
+clusters can pull them without credentials.
 
 ## Manual Railway deployment
 
@@ -62,7 +88,8 @@ release; it contains no credentials.
 Some external installers (the Foundry bootstrap script) and transitive
 dependencies remain mutable. The manifest
 records a build's inputs; it does not guarantee byte-for-byte rebuilds. CI builds
-and tests an image but does not publish a container image or deploy Railway.
+and tests an image on every change; only the Release workflow publishes one, and
+neither deploys Railway.
 Deploy the desired tag/commit through the Railway workflow or service settings,
 then verify `/livez` reports the expected version. `/livez` checks the HTTP process;
 verify Hermes responses and any configured integrations separately.

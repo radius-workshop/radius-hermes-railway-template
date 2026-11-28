@@ -11,20 +11,33 @@ It runs the same image and entrypoint as Railway. Railway Variables become
 
 ## Quick start
 
+Each release publishes the chart to `oci://ghcr.io/radius-workshop/charts/hermes-agent`
+and the image to `ghcr.io/radius-workshop/radius-hermes-railway-template`, both
+with the template version (`VERSION`, without the `v`). The chart's default
+image tag is its `appVersion`, so you don't build anything:
+
 ```sh
 kubectl create namespace hermes
 kubectl -n hermes create secret generic hermes-agent \
   --from-literal=OPENROUTER_API_KEY=sk-or-v1-... \
   --from-literal=TELEGRAM_BOT_TOKEN=123456:...
-helm install hermes deploy/helm/hermes-agent -n hermes \
-  -f deploy/helm/hermes-agent/examples/minimal.yaml \
-  --set image.repository=<registry>/radius-hermes --set image.tag=<tag>
+helm install hermes oci://ghcr.io/radius-workshop/charts/hermes-agent --version <version> -n hermes \
+  --set agent.existingSecret=hermes-agent \
+  --set-string agent.config.TELEGRAM_ALLOWED_USERS=123456789
 helm test hermes -n hermes
 ```
 
-The image isn't published to a registry yet. Build it from the repository root
-(`docker build -t <registry>/radius-hermes:<tag> .`) and push it, or load it
-into a local cluster (`kind load docker-image ...`).
+The files in [examples](examples) work with either install: pass one with `-f`.
+
+To develop the chart or the image, install from this directory and an image you
+built from the repository root (`docker build -t <registry>/radius-hermes:<tag> .`).
+Push it, or load it into a local cluster (`kind load docker-image ...`):
+
+```sh
+helm install hermes deploy/helm/hermes-agent -n hermes \
+  -f deploy/helm/hermes-agent/examples/minimal.yaml \
+  --set image.repository=<registry>/radius-hermes --set image.tag=<tag>
+```
 
 The entrypoint validates the Secret on boot, as on Railway: you need a provider
 (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY` plus
@@ -109,6 +122,21 @@ through the proxy. Keep `agentDirectEgress` on unless you allow those
 destinations some other way (`extraAgentEgress`, or an FQDN policy from your CNI
 in `extraObjects`).
 
+On clusters with NodeLocal DNSCache (GKE among them), pods resolve names
+through a link-local address, `169.254.20.10`. The default `networkPolicy.dns`
+pod selector doesn't match it, and `privateCidrs` excludes it, so DNS fails.
+Allow port 53 to it on both policies:
+
+```yaml
+networkPolicy:
+  extraAgentEgress:
+    - to: [{ ipBlock: { cidr: 169.254.20.10/32 } }]
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+  extraEgressProxyEgress:
+    - to: [{ ipBlock: { cidr: 169.254.20.10/32 } }]
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+```
+
 ## Adding platform integrations later
 
 The chart deliberately leaves cloud-specific pieces out and exposes hooks
@@ -126,6 +154,50 @@ instead. Each row needs values only, not a fork:
 | Backups | `persistence.storageClass`, `persistence.annotations`, `extraObjects` | Encrypted StorageClass, Velero, `VolumeSnapshot` |
 | Image policy | `image.digest`, `imagePullSecrets` | Admission policies that verify digests or signatures |
 | Anything else | `extraObjects` (rendered with `tpl`), `helm --post-renderer` | Raw manifests, Kustomize patches |
+
+## Many agents on one cluster
+
+Install one release per agent, each in its own namespace. The release name can
+be `hermes-agent` in every namespace: all objects are namespaced, so nothing
+collides. Keep the settings every agent shares in one values file and pass a
+small per-agent file after it:
+
+```yaml
+# alice.yaml
+publicUrl: https://alice.agents.example.com
+ingress:
+  host: alice.agents.example.com
+  tlsSecretName: alice-agent-tls
+agent:
+  config:
+    SLACK_ALLOWED_USERS: U0123456789
+```
+
+Each agent needs its own:
+
+- Slack app. Two gateways on one app answer every message twice.
+- `/data` volume. It holds the wallet, which is also the key behind the agent's identity.
+- egress CA and token seed (`EGRESS_CA_CERT`, `EGRESS_CA_KEY`, `EGRESS_TOKEN_SEED`).
+- `PUBLIC_URL`. The `did:web` identity derives from it.
+
+`extraObjects` are rendered with `tpl`, so the shared file can name each
+agent's secrets after its namespace, for example an `ExternalSecret` whose
+remote key is `"{{ .Release.Namespace }}-secrets"`. A provider key that all
+agents share can live in one entry of your secret manager and be merged into
+each agent's egress Secret there, for example a second `dataFrom` entry in the
+same `ExternalSecret`.
+
+Agents call each other through their public URLs, as on Railway. With
+`networkPolicy.enabled`, that traffic leaves through the public internet rule,
+so you need no extra rules between namespaces. If the public URLs resolve to a
+private load balancer address, `privateCidrs` blocks it: allow it with
+`extraAgentEgress` and, with the egress proxy on, `extraEgressProxyEgress`.
+
+Inbound A2A calls are authorized by `TRUSTED_DIDS`, a comma-separated list of
+peer DIDs (`did:web:alice.agents.example.com`). An empty list denies every
+external caller. An agent's own DID in the list does no harm, so one list of
+all agents can go in the shared file's `agent.config`. Adding an agent then
+changes every agent's ConfigMap, which restarts every agent.
 
 ## Moving from Railway
 

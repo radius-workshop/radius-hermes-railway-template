@@ -2,9 +2,9 @@ apiVersion: v2
 name: hermes-agent
 description: Hermes agent with Radius wallet tools, A2A discovery and an optional egress proxy, on any Kubernetes cluster.
 type: application
-# Chart version; bump on chart changes.
+# Both equal VERSION at the repo root (scripts/validate_release.py checks), so
+# each release publishes a chart whose default image tag (appVersion) exists.
 version: 0.2.0
-# Template version (VERSION at the repo root); the default image tag.
 appVersion: "0.2.0"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/radius-workshop/radius-hermes-railway-template
