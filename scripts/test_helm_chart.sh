@@ -159,8 +159,9 @@ u = urlsplit(os.environ['EGRESS_PROXY_URL'])
 socket.create_connection((u.hostname, u.port), timeout=5).close()
 " || fail "agent cannot reach the egress proxy"
 # Without the proxy token, iron-proxy refuses a secret's own host with 403. Getting
-# that status proves the agent trusts the egress CA (TLS is intercepted).
-code="$(agent_exec sh -c 'curl -sS -o /dev/null -w "%{http_code}" --cacert /data/.hermes/egress/ca-bundle.crt -x "$EGRESS_PROXY_URL" https://openrouter.ai/api/v1/models')" \
+# that status proves the agent trusts the egress CA (TLS is intercepted). A POST,
+# because OpenRouter GETs (its public model list) may pass without the token.
+code="$(agent_exec sh -c 'curl -sS -o /dev/null -w "%{http_code}" --cacert /data/.hermes/egress/ca-bundle.crt -x "$EGRESS_PROXY_URL" -X POST -H "Content-Type: application/json" -d "{}" https://openrouter.ai/api/v1/chat/completions')" \
   || fail "TLS through the egress proxy failed (CA not trusted?)"
 [[ "$code" == "403" ]] || fail "expected the proxy to refuse an untokened request with 403, got $code"
 
