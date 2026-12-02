@@ -58,6 +58,13 @@ class TokenTests(unittest.TestCase):
         self.assertTrue(bot_id.isdigit() and len(bot_id) == 10 and rest.startswith("hermes-egress-"))
         self.assertNotEqual(bot, egress.proxy_token(b"t" * 48, specs["SLACK_BOT_TOKEN"]))
 
+    def test_hopscotch_key_is_swapped_on_its_api_host_only(self):
+        spec = egress.CATALOG["HOPSCOTCH_API_KEY"]
+        self.assertEqual(spec.hosts, ("api.hopscotchlabs.ai",))
+        self.assertEqual(spec.headers, ("Authorization",))
+        self.assertEqual(spec.tokenless_methods, ())  # Hopscotch has no unauthenticated routes
+        self.assertTrue(egress.proxy_token(SEED.encode(), spec).startswith("ub_live_hermes-egress-"))
+
     def test_short_seed_and_unknown_or_uncovered_names_are_refused(self):
         with self.assertRaisesRegex(egress.EgressError, "EGRESS_TOKEN_SEED"):
             egress._seed({"EGRESS_TOKEN_SEED": "short"})
@@ -142,6 +149,13 @@ class AgentSideTests(unittest.TestCase):
         _, warnings = egress.client_env(env, self.state)
         self.assertTrue(any("EGRESS_HOSTS_OPENAI_API_KEY" in w for w in warnings))
         _, warnings = egress.client_env({**env, "EGRESS_HOSTS_OPENAI_API_KEY": "llm.example.com"}, self.state)
+        self.assertEqual(warnings, [])
+
+    def test_hopscotch_base_url_elsewhere_is_reported(self):
+        env = agent_env(EGRESS_SECRETS="HOPSCOTCH_API_KEY", HOPSCOTCH_BASE_URL="https://llm.example.com/v1")
+        _, warnings = egress.client_env(env, self.state)
+        self.assertTrue(any("EGRESS_HOSTS_HOPSCOTCH_API_KEY" in w for w in warnings))
+        _, warnings = egress.client_env({**env, "HOPSCOTCH_BASE_URL": "https://api.hopscotchlabs.ai/v1"}, self.state)
         self.assertEqual(warnings, [])
 
     def test_private_key_in_cert_variable_is_refused(self):
