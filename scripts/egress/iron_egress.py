@@ -81,14 +81,21 @@ class SecretSpec:
     prefix: str = ""
     # Hosts the client also needs that never see the secret (added to an explicit allowlist).
     companions: Tuple[str, ...] = ()
+    # Methods that may reach the secret's hosts without the token, for public
+    # endpoints clients call unauthenticated. The token is still swapped when sent.
+    tokenless_methods: Tuple[str, ...] = ()
 
 
-def _spec(name, hosts, headers=("Authorization",), *, path=False, query=False, prefix="", companions=()):
-    return SecretSpec(name, tuple(hosts), tuple(headers), path, query, prefix, tuple(companions))
+def _spec(name, hosts, headers=("Authorization",), *, path=False, query=False, prefix="", companions=(),
+          tokenless_methods=()):
+    return SecretSpec(name, tuple(hosts), tuple(headers), path, query, prefix, tuple(companions),
+                      tuple(tokenless_methods))
 
 
 CATALOG: Dict[str, SecretSpec] = {s.name: s for s in (
-    _spec("OPENROUTER_API_KEY", ("openrouter.ai", "*.openrouter.ai"), prefix="sk-or-v1-"),
+    # Hermes reads the public model list (GET /api/v1/models) with no key.
+    _spec("OPENROUTER_API_KEY", ("openrouter.ai", "*.openrouter.ai"), prefix="sk-or-v1-",
+          tokenless_methods=("GET", "HEAD")),
     _spec("OPENAI_API_KEY", ("api.openai.com",), prefix="sk-"),
     _spec("ANTHROPIC_API_KEY", ("api.anthropic.com",), ("x-api-key", "Authorization"), prefix="sk-ant-"),
     _spec("NOUS_API_KEY", ("inference.nousresearch.com",)),
@@ -126,8 +133,8 @@ def is_true(value: Optional[str], default: bool = False) -> bool:
 
 def _custom_specs(env: Mapping[str, str]) -> Dict[str, SecretSpec]:
     """EGRESS_CUSTOM_SECRETS: JSON {"NAME": {"hosts": [...], "headers": [...],
-    "path": bool, "query": bool, "prefix": str}}. Holds no secret values, so it
-    is set on both services."""
+    "path": bool, "query": bool, "prefix": str, "tokenless_methods": [...]}}.
+    Holds no secret values, so it is set on both services."""
     raw = (env.get("EGRESS_CUSTOM_SECRETS") or "").strip()
     if not raw:
         return {}
@@ -141,9 +148,14 @@ def _custom_specs(env: Mapping[str, str]) -> Dict[str, SecretSpec]:
     for name, item in data.items():
         if not isinstance(item, dict) or not item.get("hosts"):
             raise EgressError(f"EGRESS_CUSTOM_SECRETS[{name}] needs a non-empty \"hosts\" list.")
+        tokenless = item.get("tokenless_methods", [])
+        if not isinstance(tokenless, list) or not set(map(str, tokenless)) <= set(HTTP_METHODS):
+            raise EgressError(
+                f"EGRESS_CUSTOM_SECRETS[{name}].tokenless_methods must be a list of: {', '.join(HTTP_METHODS)}.")
         specs[name] = _spec(
             name, item["hosts"], item.get("headers", ("Authorization",)),
             path=bool(item.get("path")), query=bool(item.get("query")), prefix=str(item.get("prefix", "")),
+            tokenless_methods=[str(m) for m in tokenless],
         )
     return specs
 
@@ -304,25 +316,33 @@ def build_proxy_config(
 
     rules = []
     for spec in specs:
-        rules.append({
-            "source": {"type": "env", "var": spec.name},
-            "replace": {
-                "proxy_value": proxy_token(seed, spec),
-                "match_headers": list(spec.headers),
-                "match_path": spec.match_path,
-                "match_query": spec.match_query,
-                "match_body": False,
-                # Fail closed: a request to this secret's host without its token
-                # is rejected, so nothing can reach it with other credentials.
-                # Two require rules on one host would reject each other's
-                # requests, so shared hosts (Slack bot + app tokens) opt out.
-                "require": all(host_owners[h] == 1 for h in spec.hosts),
-            },
-            # CONNECT runs through the pipeline too, before any header is
-            # visible, so a require rule matching it would refuse every tunnel.
-            # Matching only the inner requests keeps require meaningful.
-            "rules": [{"host": h, "methods": list(HTTP_METHODS)} for h in spec.hosts],
-        })
+        # Fail closed: a request to this secret's host without its token is
+        # rejected, so nothing can reach it with other credentials. Two require
+        # rules on one host would reject each other's requests, so shared hosts
+        # (Slack bot + app tokens) opt out.
+        require = all(host_owners[h] == 1 for h in spec.hosts)
+        # iron-proxy rules can't exclude a path, so a spec's tokenless methods
+        # get their own entry that swaps the token without requiring it.
+        open_methods = [m for m in HTTP_METHODS if m in spec.tokenless_methods] if require else []
+        groups = [([m for m in HTTP_METHODS if m not in open_methods], require)]
+        if open_methods:
+            groups.append((open_methods, False))
+        for methods, required in groups:
+            rules.append({
+                "source": {"type": "env", "var": spec.name},
+                "replace": {
+                    "proxy_value": proxy_token(seed, spec),
+                    "match_headers": list(spec.headers),
+                    "match_path": spec.match_path,
+                    "match_query": spec.match_query,
+                    "match_body": False,
+                    "require": required,
+                },
+                # CONNECT runs through the pipeline too, before any header is
+                # visible, so a require rule matching it would refuse every tunnel.
+                # Matching only the inner requests keeps require meaningful.
+                "rules": [{"host": h, "methods": methods} for h in spec.hosts],
+            })
 
     allowlist: Dict = {"domains": allowed}
     if is_true(env.get("EGRESS_ALLOWLIST_WARN_ONLY")):

@@ -105,9 +105,13 @@ data = json.loads((work / "ca.json").read_text())
 (work / "ca.key").write_text(data["key"] + "\n")
 PY
   log "Creating Secrets"
+  # The fake Telegram token is rejected, and a gateway with no platform up
+  # exits. The local API server keeps one platform up, as on Railway, so the
+  # gateway stays running (degraded) for the rest of the test.
   kubectl -n "$NS" create secret generic hermes-agent \
     --from-file=EGRESS_TOKEN_SEED="$work/seed" \
     --from-file=EGRESS_CA_CERT="$work/ca.crt" \
+    --from-literal=API_SERVER_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(24))')" \
     --from-literal=JWT_API_KEY=chart-test-api-key >/dev/null
   kubectl -n "$NS" create secret generic hermes-egress \
     --from-file=EGRESS_TOKEN_SEED="$work/seed" \
@@ -159,8 +163,9 @@ u = urlsplit(os.environ['EGRESS_PROXY_URL'])
 socket.create_connection((u.hostname, u.port), timeout=5).close()
 " || fail "agent cannot reach the egress proxy"
 # Without the proxy token, iron-proxy refuses a secret's own host with 403. Getting
-# that status proves the agent trusts the egress CA (TLS is intercepted).
-code="$(agent_exec sh -c 'curl -sS -o /dev/null -w "%{http_code}" --cacert /data/.hermes/egress/ca-bundle.crt -x "$EGRESS_PROXY_URL" https://openrouter.ai/api/v1/models')" \
+# that status proves the agent trusts the egress CA (TLS is intercepted). A POST,
+# because OpenRouter GETs (its public model list) may pass without the token.
+code="$(agent_exec sh -c 'curl -sS -o /dev/null -w "%{http_code}" --cacert /data/.hermes/egress/ca-bundle.crt -x "$EGRESS_PROXY_URL" -X POST -H "Content-Type: application/json" -d "{}" https://openrouter.ai/api/v1/chat/completions')" \
   || fail "TLS through the egress proxy failed (CA not trusted?)"
 [[ "$code" == "403" ]] || fail "expected the proxy to refuse an untokened request with 403, got $code"
 
@@ -190,5 +195,17 @@ wallet_after="$(agent_exec cat /data/.hermes/.radius-cli/address)"
 did_after="$(did_doc)"
 [[ "$wallet_before" == "$wallet_after" ]] || fail "wallet changed across restart: $wallet_before -> $wallet_after"
 [[ "$did_before" == "$did_after" ]] || fail "DID document (keys) changed across restart"
+
+log "Checking the Hermes gateway starts and stays up"
+# Not grep -q: it exits on the first match, kubectl then dies of SIGPIPE, and
+# pipefail turns the match into a failure.
+gateway_running() { kubectl -n "$NS" logs "$AGENT" -c agent 2>/dev/null | grep "Gateway running with" >/dev/null; }
+for _ in $(seq 1 60); do
+  gateway_running && break
+  sleep 2
+done
+gateway_running || fail "the Hermes gateway did not report running"
+restarts="$(kubectl -n "$NS" get pod "$AGENT" -o jsonpath='{.status.containerStatuses[?(@.name=="agent")].restartCount}')"
+[[ "$restarts" == "0" ]] || fail "the agent container restarted $restarts time(s) after boot"
 
 log "PASS: chart installed under Pod Security 'restricted'; discovery, egress isolation, NetworkPolicy and persistence verified (wallet $wallet_after)"

@@ -74,7 +74,16 @@ class TokenTests(unittest.TestCase):
         })
         self.assertEqual(specs[0].hosts, ("api.acme.test",))
         self.assertEqual(specs[0].headers, ("X-Acme",))
+        self.assertEqual(specs[0].tokenless_methods, ())
         self.assertEqual(specs[1].hosts, ("llm.internal.example",))
+
+    def test_custom_tokenless_methods(self):
+        env = {"EGRESS_SECRETS": "ACME_TOKEN"}
+        env["EGRESS_CUSTOM_SECRETS"] = json.dumps({"ACME_TOKEN": {"hosts": ["a.test"], "tokenless_methods": ["GET"]}})
+        self.assertEqual(egress.managed_specs(env)[0].tokenless_methods, ("GET",))
+        env["EGRESS_CUSTOM_SECRETS"] = json.dumps({"ACME_TOKEN": {"hosts": ["a.test"], "tokenless_methods": ["CONNECT"]}})
+        with self.assertRaisesRegex(egress.EgressError, "tokenless_methods"):
+            egress.managed_specs(env)
 
 
 class GenCaTests(unittest.TestCase):
@@ -183,11 +192,26 @@ class ProxySideTests(unittest.TestCase):
         self.assertEqual(cfg["proxy"]["http_listen"], "[::]:9091")
         self.assertIn("fc00::/7", cfg["proxy"]["upstream_deny_cidrs"])
         self.assertEqual(cfg["transforms"][0]["config"]["domains"], ["*"])
-        rules = {r["source"]["var"]: r["replace"] for r in cfg["transforms"][1]["config"]["secrets"]}
-        self.assertTrue(rules["OPENROUTER_API_KEY"]["require"])
+        entries = cfg["transforms"][1]["config"]["secrets"]
+        by_var = {}
+        for entry in entries:
+            by_var.setdefault(entry["source"]["var"], []).append(entry)
+
+        # OpenRouter writes fail closed; its public reads (GET /api/v1/models,
+        # which Hermes calls with no key) pass without the token.
+        required, optional = by_var["OPENROUTER_API_KEY"]
+        self.assertTrue(required["replace"]["require"])
+        self.assertEqual(required["rules"][0]["methods"], ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+        self.assertFalse(optional["replace"]["require"])
+        self.assertEqual(optional["rules"][0]["methods"], ["GET", "HEAD"])
+        self.assertEqual(required["replace"]["proxy_value"], optional["replace"]["proxy_value"])
+        self.assertEqual([r["host"] for r in optional["rules"]], ["openrouter.ai", "*.openrouter.ai"])
+
         # Bot and app tokens share slack.com; two require rules would reject each other.
-        self.assertFalse(rules["SLACK_BOT_TOKEN"]["require"])
-        self.assertFalse(rules["SLACK_APP_TOKEN"]["require"])
+        for name in ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"):
+            (entry,) = by_var[name]
+            self.assertFalse(entry["replace"]["require"])
+            self.assertEqual(entry["rules"][0]["methods"], list(egress.HTTP_METHODS))
 
     def test_explicit_allowlist_includes_secret_hosts(self):
         cfg_path, _ = egress.prepare_proxy(self.proxy_env(EGRESS_ALLOWED_HOSTS="grug402.dev"), self.state)
@@ -216,6 +240,8 @@ class _Echo(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    do_POST = do_GET  # noqa: N815
+
     def log_message(self, *args):
         pass
 
@@ -240,6 +266,9 @@ class LiveIronProxyTests(unittest.TestCase):
         # is localhost with the secret bound to a different name.
         other = self._testMethodName == "test_token_not_swapped_on_other_hosts"
         self.secret_host = "api.acme.invalid" if other else "localhost"
+        secret = {"hosts": [self.secret_host], "prefix": "acme_"}
+        if self._testMethodName.startswith("test_tokenless"):
+            secret["tokenless_methods"] = ["GET"]
         self._tmp = tempfile.TemporaryDirectory()
         tmp = Path(self._tmp.name)
         # Upstream HTTPS echo server with a certificate the proxy trusts via SSL_CERT_FILE.
@@ -277,7 +306,7 @@ class LiveIronProxyTests(unittest.TestCase):
             "SSL_CERT_FILE": str(tmp / "up.crt"),
             "EGRESS_TOKEN_SEED": SEED, "EGRESS_CA_CERT": cert_pem, "EGRESS_CA_KEY": key_pem,
             "EGRESS_SECRETS": "ACME_TOKEN",
-            "EGRESS_CUSTOM_SECRETS": json.dumps({"ACME_TOKEN": {"hosts": [self.secret_host], "prefix": "acme_"}}),
+            "EGRESS_CUSTOM_SECRETS": json.dumps({"ACME_TOKEN": secret}),
             "ACME_TOKEN": "acme-REAL-VALUE",
             "EGRESS_PORT": str(self.port), "EGRESS_LISTEN_HOST": "127.0.0.1",
             "EGRESS_DENY_CIDRS": "",  # the upstream is on loopback
@@ -305,13 +334,13 @@ class LiveIronProxyTests(unittest.TestCase):
         self.upstream.shutdown()
         self._tmp.cleanup()
 
-    def fetch(self, host, auth):
+    def fetch(self, host, auth, method="GET"):
         """CONNECT through the tunnel listener, as HTTPS_PROXY clients do."""
         conn = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=10,
                                            context=ssl.create_default_context(cafile=self.ca_file))
         conn.set_tunnel(host, self.up_port)
         try:
-            conn.request("GET", "/v1/echo", headers={"Authorization": auth})
+            conn.request(method, "/v1/echo", headers={"Authorization": auth} if auth else {})
             resp = conn.getresponse()
             data = resp.read()
             return resp.status, json.loads(data) if resp.status == 200 else None
@@ -326,6 +355,18 @@ class LiveIronProxyTests(unittest.TestCase):
     def test_request_without_token_is_rejected_on_secret_host(self):
         status, _ = self.fetch("localhost", "Bearer some-other-credential")
         self.assertEqual(status, 403)
+
+    def test_tokenless_method_passes_without_token_and_others_stay_closed(self):
+        status, body = self.fetch("localhost", "")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["headers"].get("Authorization", ""), "")
+        status, body = self.fetch("localhost", f"Bearer {self.token}")
+        self.assertEqual(body["headers"]["Authorization"], "Bearer acme-REAL-VALUE")
+        status, _ = self.fetch("localhost", "Bearer some-other-credential", method="POST")
+        self.assertEqual(status, 403)
+        status, body = self.fetch("localhost", f"Bearer {self.token}", method="POST")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["headers"]["Authorization"], "Bearer acme-REAL-VALUE")
 
     def test_token_not_swapped_on_other_hosts(self):
         status, body = self.fetch("localhost", f"Bearer {self.token}")

@@ -390,7 +390,7 @@ agent service (tokens only) ──HTTPS_PROXY──▶ egress service (real secr
 
 - Tokens are derived from a shared seed (HMAC-SHA256), so neither service sends the other anything at runtime.
 - iron-proxy terminates TLS with your CA and swaps a token only on the hosts that secret belongs to. A token sent anywhere else passes through unchanged and is worthless.
-- On a secret's own host, a request without its token is refused (403), so the agent can't reach it with other credentials. Exception: hosts shared by two secrets, such as Slack's bot and app tokens.
+- On a secret's own host, a request without its token is refused (403), so the agent can't reach it with other credentials. Exceptions: hosts shared by two secrets, such as Slack's bot and app tokens, and OpenRouter's `GET`/`HEAD` requests, because Hermes reads OpenRouter's public model list (`/api/v1/models`) without a key. Writes to OpenRouter still need the token.
 - iron-proxy runs with only the managed secrets and a few infrastructure variables in its environment. It refuses to dial loopback, link-local (cloud metadata), RFC1918, CGNAT or IPv6 ULA addresses, which covers Railway's private network, so the proxy can't be used to reach sibling services.
 - If a managed secret still has a real value on the agent service, the agent refuses to boot (`EGRESS_ENFORCE=false` downgrades that to a warning for migration).
 
@@ -450,6 +450,8 @@ Tokens keep each provider's key prefix (`xoxb-`, `xapp-1-`, `sk-or-v1-`, …) so
 ```json
 {"ACME_API_KEY": {"hosts": ["api.acme.com"], "headers": ["X-Acme-Key"], "query": false, "path": false, "prefix": ""}}
 ```
+
+Add `"tokenless_methods": ["GET"]` to let those methods reach the secret's hosts without the token, for public endpoints the client calls unauthenticated. Other methods still need it.
 
 These stay on the agent service, because they aren't sent as a swappable HTTP credential: `DISCORD_BOT_TOKEN` (sent inside the gateway websocket), `RADIUS_PRIVATE_KEY` (local signing; it lives in the radius-cli keystore and is no longer written to `.env`), and the inbound auth secrets `WEBHOOK_SECRET`, `JWT_API_KEY` and `HERMES_API_KEY`. `git` over HTTPS sends `GITHUB_TOKEN` base64-encoded inside Basic auth, which can't be swapped; the API and `gh` work.
 
