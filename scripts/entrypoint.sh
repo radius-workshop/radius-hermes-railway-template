@@ -1459,21 +1459,15 @@ _wait_for_agent_server() {
       return 1
     fi
 
-    local token
-    token=$(python3 /app/scripts/agent_server/gen_jwt.py 2>/dev/null \
-      | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('token',''))" 2>/dev/null)
-
-    if [[ -n "$token" ]]; then
-      local response status
-      response=$(curl -sf -w "\n%{http_code}" \
-        -H "Authorization: Bearer ${token}" \
-        "http://localhost:${port}/health" 2>/dev/null)
-      status="${response##*$'\n'}"
-      local body="${response%$'\n'*}"
-      if [[ "$status" == "200" ]]; then
-        echo "[bootstrap] Agent server ready (attempt ${attempt}): ${body}"
-        return 0
-      fi
+    # /livez needs no token. /health only accepts local tokens, and gen_jwt.py
+    # mints outbound ones, so probing /health failed on every boot.
+    local response status
+    response=$(curl -sf -w "\n%{http_code}" "http://localhost:${port}/livez" 2>/dev/null)
+    status="${response##*$'\n'}"
+    local body="${response%$'\n'*}"
+    if [[ "$status" == "200" ]]; then
+      echo "[bootstrap] Agent server ready (attempt ${attempt}): ${body}"
+      return 0
     fi
 
     sleep 2
