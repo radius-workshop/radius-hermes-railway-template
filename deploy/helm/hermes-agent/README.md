@@ -27,8 +27,8 @@ The image isn't published to a registry yet. Build it from the repository root
 into a local cluster (`kind load docker-image ...`).
 
 The entrypoint validates the Secret on boot, as on Railway: you need a provider
-(`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY` plus
-`OPENAI_BASE_URL`) and at least one platform (Telegram, Discord, or both Slack
+(`OPENROUTER_API_KEY`, `HOPSCOTCH_API_KEY`, `ANTHROPIC_API_KEY`, or
+`OPENAI_API_KEY` plus `OPENAI_BASE_URL`) and at least one platform (Telegram, Discord, or both Slack
 tokens). Watch the logs with `kubectl -n hermes logs -f statefulset/hermes-hermes-agent`.
 
 ## What it deploys

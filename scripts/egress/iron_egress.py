@@ -96,6 +96,8 @@ CATALOG: Dict[str, SecretSpec] = {s.name: s for s in (
     # Hermes reads the public model list (GET /api/v1/models) with no key.
     _spec("OPENROUTER_API_KEY", ("openrouter.ai", "*.openrouter.ai"), prefix="sk-or-v1-",
           tokenless_methods=("GET", "HEAD")),
+    # Hopscotch Labs: OpenAI-compatible gateway; every route, /v1/models included, needs the key.
+    _spec("HOPSCOTCH_API_KEY", ("api.hopscotchlabs.ai",), prefix="ub_live_"),
     _spec("OPENAI_API_KEY", ("api.openai.com",), prefix="sk-"),
     _spec("ANTHROPIC_API_KEY", ("api.anthropic.com",), ("x-api-key", "Authorization"), prefix="sk-ant-"),
     _spec("NOUS_API_KEY", ("inference.nousresearch.com",)),
@@ -267,6 +269,12 @@ def client_env(env: Mapping[str, str], state_dir: Path) -> Tuple[Dict[str, str],
         if (urlsplit(base_url).hostname or "") != "api.openai.com":
             warnings.append("OPENAI_BASE_URL is not api.openai.com, so OPENAI_API_KEY is never swapped there. Set "
                             "EGRESS_HOSTS_OPENAI_API_KEY to that host on both services.")
+    hopscotch_url = (env.get("HOPSCOTCH_BASE_URL") or "").strip()
+    if "HOPSCOTCH_API_KEY" in managed and hopscotch_url and not env.get("EGRESS_HOSTS_HOPSCOTCH_API_KEY"):
+        from urllib.parse import urlsplit
+        if (urlsplit(hopscotch_url).hostname or "") != "api.hopscotchlabs.ai":
+            warnings.append("HOPSCOTCH_BASE_URL is not api.hopscotchlabs.ai, so HOPSCOTCH_API_KEY is never swapped there. "
+                            "Set EGRESS_HOSTS_HOPSCOTCH_API_KEY to that host on both services.")
     if env.get("DISCORD_BOT_TOKEN"):
         warnings.append("DISCORD_BOT_TOKEN stays on the agent service: Discord sends it inside the gateway websocket payload.")
 

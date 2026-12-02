@@ -47,12 +47,15 @@ get_var() { echo "$vars_json" | python3 -c "import sys,json; d=json.load(sys.std
 
 # ── Check: AI provider ───────────────────────────────────────────────────────
 OPENROUTER_API_KEY="$(get_var OPENROUTER_API_KEY)"
+HOPSCOTCH_API_KEY="$(get_var HOPSCOTCH_API_KEY)"
 OPENAI_BASE_URL="$(get_var OPENAI_BASE_URL)"
 OPENAI_API_KEY="$(get_var OPENAI_API_KEY)"
 ANTHROPIC_API_KEY="$(get_var ANTHROPIC_API_KEY)"
 
 provider_ok=false
 if [[ -n "$OPENROUTER_API_KEY" ]]; then
+  provider_ok=true
+elif [[ -n "$HOPSCOTCH_API_KEY" ]]; then
   provider_ok=true
 elif [[ -n "$OPENAI_BASE_URL" && -n "$OPENAI_API_KEY" ]]; then
   provider_ok=true
@@ -63,6 +66,7 @@ fi
 if ! $provider_ok; then
   error "No AI provider configured. Set one of:"
   echo "  • OPENROUTER_API_KEY"
+  echo "  • HOPSCOTCH_API_KEY (Hopscotch Labs)"
   echo "  • OPENAI_BASE_URL + OPENAI_API_KEY"
   echo "  • ANTHROPIC_API_KEY"
   echo ""

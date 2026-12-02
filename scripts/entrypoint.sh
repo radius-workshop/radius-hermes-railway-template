@@ -149,6 +149,10 @@ has_valid_provider_config() {
     return 0
   fi
 
+  if [[ -n "${HOPSCOTCH_API_KEY:-}" ]]; then
+    return 0
+  fi
+
   if [[ -n "${OPENAI_BASE_URL:-}" && -n "${OPENAI_API_KEY:-}" ]]; then
     return 0
   fi
@@ -208,8 +212,19 @@ PYEOF
 fi
 
 if ! has_valid_provider_config; then
-  echo "[bootstrap] ERROR: Configure a provider: OPENROUTER_API_KEY, or OPENAI_BASE_URL+OPENAI_API_KEY, or ANTHROPIC_API_KEY." >&2
+  echo "[bootstrap] ERROR: Configure a provider: OPENROUTER_API_KEY, HOPSCOTCH_API_KEY, OPENAI_BASE_URL+OPENAI_API_KEY, or ANTHROPIC_API_KEY." >&2
   exit 1
+fi
+
+# === Hopscotch Labs: OpenAI-compatible inference gateway ===
+# Hermes has no built-in Hopscotch provider, so a HOPSCOTCH_API_KEY registers one
+# as providers.hopscotch in config.yaml (below) and, unless another provider is
+# pinned, selects it. The key stays in the environment: config.yaml only names it.
+if [[ -n "${HOPSCOTCH_API_KEY:-}" ]]; then
+  export HERMES_INFERENCE_PROVIDER="${HERMES_INFERENCE_PROVIDER:-hopscotch}"
+  if [[ "$HERMES_INFERENCE_PROVIDER" == "hopscotch" && -z "${LLM_MODEL:-}" ]]; then
+    echo "[bootstrap] WARNING: Hopscotch needs provider-pinned model IDs (e.g. openai/gpt-5.5); set LLM_MODEL to one from GET /v1/models." >&2
+  fi
 fi
 
 validate_platforms
@@ -260,7 +275,7 @@ echo "[bootstrap] Writing runtime env to ${ENV_FILE}"
 } > "$ENV_FILE"
 
 for key in \
-  OPENROUTER_API_KEY OPENAI_API_KEY OPENAI_BASE_URL ANTHROPIC_API_KEY LLM_MODEL HERMES_INFERENCE_PROVIDER HERMES_PORTAL_BASE_URL NOUS_INFERENCE_BASE_URL HERMES_NOUS_MIN_KEY_TTL_SECONDS HERMES_DUMP_REQUESTS \
+  OPENROUTER_API_KEY HOPSCOTCH_API_KEY HOPSCOTCH_BASE_URL OPENAI_API_KEY OPENAI_BASE_URL ANTHROPIC_API_KEY LLM_MODEL HERMES_INFERENCE_PROVIDER HERMES_PORTAL_BASE_URL NOUS_INFERENCE_BASE_URL HERMES_NOUS_MIN_KEY_TTL_SECONDS HERMES_DUMP_REQUESTS \
   TELEGRAM_BOT_TOKEN TELEGRAM_ALLOWED_USERS TELEGRAM_ALLOW_ALL_USERS TELEGRAM_HOME_CHANNEL TELEGRAM_HOME_CHANNEL_NAME \
   DISCORD_BOT_TOKEN DISCORD_ALLOWED_USERS DISCORD_ALLOW_ALL_USERS DISCORD_HOME_CHANNEL DISCORD_HOME_CHANNEL_NAME DISCORD_REQUIRE_MENTION DISCORD_FREE_RESPONSE_CHANNELS \
   SLACK_BOT_TOKEN SLACK_APP_TOKEN SLACK_ALLOWED_USERS SLACK_ALLOW_ALL_USERS SLACK_HOME_CHANNEL SLACK_HOME_CHANNEL_NAME SLACK_ALLOWED_CHANNELS SLACK_STRICT_MENTION SLACK_IGNORE_OTHER_USER_MENTIONS SLACK_ALLOW_BOTS SLACK_REQUIRE_MENTION SLACK_REACTION_TRIGGERS WHATSAPP_ENABLED WHATSAPP_ALLOWED_USERS \
@@ -360,6 +375,35 @@ if [[ -n "${LLM_MODEL:-}" ]]; then
   else
     sed -i "1s|^|model: ${LLM_MODEL}\n|" "$CONFIG_FILE"
   fi
+fi
+
+# Re-applied on every boot so HOPSCOTCH_BASE_URL changes take effect. An entry
+# left behind after HOPSCOTCH_API_KEY is removed is unused unless selected.
+if [[ -n "${HOPSCOTCH_API_KEY:-}" ]]; then
+  python3 - <<'PYEOF' || echo "[bootstrap] WARNING: Could not register the Hopscotch provider in config.yaml." >&2
+import os
+from pathlib import Path
+
+import yaml
+
+cfg_file = Path(os.environ["HERMES_HOME"]) / "config.yaml"
+with cfg_file.open() as f:
+    cfg = yaml.safe_load(f) or {}
+if not isinstance(cfg, dict):
+    raise SystemExit(f"{cfg_file} is not a mapping")
+providers = cfg.get("providers")
+if not isinstance(providers, dict):
+    providers = cfg["providers"] = {}
+entry = providers.get("hopscotch")
+if not isinstance(entry, dict):
+    entry = providers["hopscotch"] = {}
+base_url = os.environ.get("HOPSCOTCH_BASE_URL", "").strip().rstrip("/") or "https://api.hopscotchlabs.ai/v1"
+entry.update(name="Hopscotch Labs", api=base_url, key_env="HOPSCOTCH_API_KEY", transport="openai_chat")
+entry.pop("api_key", None)
+with cfg_file.open("w") as f:
+    yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
+print(f"[bootstrap] providers.hopscotch -> {base_url}")
+PYEOF
 fi
 
 if [[ ! -f "$INIT_MARKER" ]]; then

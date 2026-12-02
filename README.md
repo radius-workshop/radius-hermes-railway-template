@@ -233,6 +233,7 @@ Set at least one inference provider:
 | Variable | Description |
 |---|---|
 | `OPENROUTER_API_KEY` | OpenRouter API key |
+| `HOPSCOTCH_API_KEY` | [Hopscotch Labs](#hopscotch-labs) API key (`ub_live_…`) |
 | `OPENAI_API_KEY` + `OPENAI_BASE_URL` | OpenAI-compatible provider |
 | `ANTHROPIC_API_KEY` | Anthropic direct API |
 
@@ -366,7 +367,34 @@ If you set multiple provider keys, pin which one Hermes uses:
 HERMES_INFERENCE_PROVIDER=openrouter
 ```
 
-Without this, Hermes auto-selects and may not pick the one you expect.
+Without this, Hermes auto-selects and may not pick the one you expect. The
+exception is `HOPSCOTCH_API_KEY`: it selects `hopscotch` unless you pin another
+provider here.
+
+### Hopscotch Labs
+
+[Hopscotch Labs](https://hopscotchlabs.ai) is an OpenAI-compatible inference
+gateway. To use it instead of OpenRouter:
+
+```
+HOPSCOTCH_API_KEY=ub_live_...
+LLM_MODEL=openai/gpt-5.5
+```
+
+Hermes has no built-in Hopscotch provider, so on every boot the entrypoint adds
+one to `config.yaml` as `providers.hopscotch`, pointing at
+`https://api.hopscotchlabs.ai/v1` and reading the key from `HOPSCOTCH_API_KEY`
+(the key itself is never written to `config.yaml`). It also sets
+`HERMES_INFERENCE_PROVIDER=hopscotch` when that variable is unset, so a leftover
+`OPENROUTER_API_KEY` is not picked instead. Set `HOPSCOTCH_BASE_URL` to use
+another endpoint.
+
+Hopscotch refuses bare model names: an ID must name the upstream provider, such
+as `openai/gpt-5.5` or `anthropic/claude-sonnet-5`. The default
+`openai/gpt-5.4-nano` may not be in its catalog, so set `LLM_MODEL` to an ID
+from `GET https://api.hopscotchlabs.ai/v1/models` (that call needs the key too).
+Requests draw on the workspace's prepaid credit; a `402 insufficient_credit`
+error means it has run out.
 
 ### Model override
 
@@ -432,6 +460,7 @@ Locally: put the shared settings in `.env` and the real secrets plus `EGRESS_CA_
 | Secret | Hosts | Where the token is swapped |
 |---|---|---|
 | `OPENROUTER_API_KEY` | `openrouter.ai`, `*.openrouter.ai` | `Authorization` |
+| `HOPSCOTCH_API_KEY` | `api.hopscotchlabs.ai` | `Authorization` |
 | `OPENAI_API_KEY`, `VOICE_TOOLS_OPENAI_KEY` | `api.openai.com` | `Authorization` |
 | `ANTHROPIC_API_KEY` | `api.anthropic.com` | `x-api-key`, `Authorization` |
 | `NOUS_API_KEY` | `inference.nousresearch.com` | `Authorization` |
