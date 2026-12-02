@@ -197,12 +197,14 @@ did_after="$(did_doc)"
 [[ "$did_before" == "$did_after" ]] || fail "DID document (keys) changed across restart"
 
 log "Checking the Hermes gateway starts and stays up"
+# Not grep -q: it exits on the first match, kubectl then dies of SIGPIPE, and
+# pipefail turns the match into a failure.
+gateway_running() { kubectl -n "$NS" logs "$AGENT" -c agent 2>/dev/null | grep "Gateway running with" >/dev/null; }
 for _ in $(seq 1 60); do
-  kubectl -n "$NS" logs "$AGENT" -c agent 2>/dev/null | grep -q "Gateway running with" && break
+  gateway_running && break
   sleep 2
 done
-kubectl -n "$NS" logs "$AGENT" -c agent | grep -q "Gateway running with" \
-  || fail "the Hermes gateway did not report running"
+gateway_running || fail "the Hermes gateway did not report running"
 restarts="$(kubectl -n "$NS" get pod "$AGENT" -o jsonpath='{.status.containerStatuses[?(@.name=="agent")].restartCount}')"
 [[ "$restarts" == "0" ]] || fail "the agent container restarted $restarts time(s) after boot"
 
