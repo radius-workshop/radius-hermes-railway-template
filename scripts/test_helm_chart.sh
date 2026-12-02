@@ -105,9 +105,13 @@ data = json.loads((work / "ca.json").read_text())
 (work / "ca.key").write_text(data["key"] + "\n")
 PY
   log "Creating Secrets"
+  # The fake Telegram token is rejected, and a gateway with no platform up
+  # exits. The local API server keeps one platform up, as on Railway, so the
+  # gateway stays running (degraded) for the rest of the test.
   kubectl -n "$NS" create secret generic hermes-agent \
     --from-file=EGRESS_TOKEN_SEED="$work/seed" \
     --from-file=EGRESS_CA_CERT="$work/ca.crt" \
+    --from-literal=API_SERVER_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(24))')" \
     --from-literal=JWT_API_KEY=chart-test-api-key >/dev/null
   kubectl -n "$NS" create secret generic hermes-egress \
     --from-file=EGRESS_TOKEN_SEED="$work/seed" \
@@ -191,5 +195,15 @@ wallet_after="$(agent_exec cat /data/.hermes/.radius-cli/address)"
 did_after="$(did_doc)"
 [[ "$wallet_before" == "$wallet_after" ]] || fail "wallet changed across restart: $wallet_before -> $wallet_after"
 [[ "$did_before" == "$did_after" ]] || fail "DID document (keys) changed across restart"
+
+log "Checking the Hermes gateway starts and stays up"
+for _ in $(seq 1 60); do
+  kubectl -n "$NS" logs "$AGENT" -c agent 2>/dev/null | grep -q "Gateway running with" && break
+  sleep 2
+done
+kubectl -n "$NS" logs "$AGENT" -c agent | grep -q "Gateway running with" \
+  || fail "the Hermes gateway did not report running"
+restarts="$(kubectl -n "$NS" get pod "$AGENT" -o jsonpath='{.status.containerStatuses[?(@.name=="agent")].restartCount}')"
+[[ "$restarts" == "0" ]] || fail "the agent container restarted $restarts time(s) after boot"
 
 log "PASS: chart installed under Pod Security 'restricted'; discovery, egress isolation, NetworkPolicy and persistence verified (wallet $wallet_after)"
