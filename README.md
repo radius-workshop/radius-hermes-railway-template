@@ -378,7 +378,7 @@ gateway. To use it instead of OpenRouter:
 
 ```
 HOPSCOTCH_API_KEY=ub_live_...
-LLM_MODEL=openai/gpt-5.5
+LLM_MODEL=anthropic/claude-sonnet-5-5
 ```
 
 Hermes has no built-in Hopscotch provider, so on every boot the entrypoint adds
@@ -390,11 +390,19 @@ one to `config.yaml` as `providers.hopscotch`, pointing at
 another endpoint.
 
 Hopscotch refuses bare model names: an ID must name the upstream provider, such
-as `openai/gpt-5.5` or `anthropic/claude-sonnet-5`. The default
+as `anthropic/claude-sonnet-5-5` or `openai-main/gpt-5.5`. The default
 `openai/gpt-5.4-nano` may not be in its catalog, so set `LLM_MODEL` to an ID
 from `GET https://api.hopscotchlabs.ai/v1/models` (that call needs the key too).
 Requests draw on the workspace's prepaid credit; a `402 insufficient_credit`
 error means it has run out.
+
+For an `anthropic/claude-*` model the entrypoint also sets `prompt_caching: true`
+for that model under `providers.hopscotch.models`, so Hermes marks its ~30k-token
+system prompt and tool list for Anthropic's prompt cache and later calls read it
+at a tenth of the input price. Hopscotch passes the marks through. Set
+`prompt_caching: false` there to turn it off; the entrypoint keeps that value.
+Other models are left alone: OpenAI caches automatically, and IDs served through
+a reseller (`eachlabs/claude-…`) are not known to pass the marks on.
 
 ### Model override
 

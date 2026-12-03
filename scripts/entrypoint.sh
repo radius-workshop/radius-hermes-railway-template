@@ -223,7 +223,7 @@ fi
 if [[ -n "${HOPSCOTCH_API_KEY:-}" ]]; then
   export HERMES_INFERENCE_PROVIDER="${HERMES_INFERENCE_PROVIDER:-hopscotch}"
   if [[ "$HERMES_INFERENCE_PROVIDER" == "hopscotch" && -z "${LLM_MODEL:-}" ]]; then
-    echo "[bootstrap] WARNING: Hopscotch needs provider-pinned model IDs (e.g. openai/gpt-5.5); set LLM_MODEL to one from GET /v1/models." >&2
+    echo "[bootstrap] WARNING: Hopscotch needs provider-pinned model IDs (e.g. anthropic/claude-sonnet-5-5); set LLM_MODEL to one from GET /v1/models." >&2
   fi
 fi
 
@@ -400,9 +400,27 @@ if not isinstance(entry, dict):
 base_url = os.environ.get("HOPSCOTCH_BASE_URL", "").strip().rstrip("/") or "https://api.hopscotchlabs.ai/v1"
 entry.update(name="Hopscotch Labs", api=base_url, key_env="HOPSCOTCH_API_KEY", transport="openai_chat")
 entry.pop("api_key", None)
+# Anthropic caches a prompt only where the request marks it, and Hermes marks
+# requests to a custom provider only for models declared prompt_caching. Hopscotch
+# passes the marks through to Anthropic, so declare it for its anthropic/claude-*
+# models: without it every call re-bills the full ~30k-token prompt. setdefault
+# keeps an operator's explicit prompt_caching: false.
+model = os.environ.get("LLM_MODEL", "").strip() or cfg.get("model")
+if isinstance(model, dict):
+    model = model.get("default") or model.get("model")
+caching = ""
+if isinstance(model, str) and model.lower().startswith("anthropic/claude"):
+    models = entry.get("models")
+    if not isinstance(models, dict):
+        models = entry["models"] = {}
+    settings = models.get(model)
+    if not isinstance(settings, dict):
+        settings = models[model] = {}
+    settings.setdefault("prompt_caching", True)
+    caching = f"; prompt caching {'on' if settings['prompt_caching'] else 'off'} for {model}"
 with cfg_file.open("w") as f:
     yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
-print(f"[bootstrap] providers.hopscotch -> {base_url}")
+print(f"[bootstrap] providers.hopscotch -> {base_url}{caching}")
 PYEOF
 fi
 
