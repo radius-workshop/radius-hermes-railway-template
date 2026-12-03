@@ -65,6 +65,39 @@ class ConfigBridgeTests(unittest.TestCase):
         self.assertNotIn("api_key", entry)
         self.assertFalse(entry["discover_models"])  # operator settings on the entry are kept
 
+    def caching(self):
+        return yaml.safe_load(self.config.read_text())["providers"]["hopscotch"].get("models")
+
+    def test_claude_on_anthropic_route_gets_prompt_caching(self):
+        self.config.write_text("model: openai/gpt-5.5\n")
+        result = self.boot(LLM_MODEL="anthropic/claude-sonnet-5-5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.caching(), {"anthropic/claude-sonnet-5-5": {"prompt_caching": True}})
+        self.assertIn("prompt caching on for anthropic/claude-sonnet-5-5", result.stdout)
+
+    def test_model_falls_back_to_config(self):
+        self.config.write_text("model:\n  default: anthropic/claude-opus-5-5\n")
+        self.assertEqual(self.boot().returncode, 0)
+        self.assertEqual(self.caching(), {"anthropic/claude-opus-5-5": {"prompt_caching": True}})
+
+    def test_other_models_and_resold_claude_are_left_alone(self):
+        for model in ("openai-main/gpt-5.5", "eachlabs/claude-sonnet-5.5"):
+            self.config.write_text("model: x\n")
+            self.assertEqual(self.boot(LLM_MODEL=model).returncode, 0)
+            self.assertIsNone(self.caching(), model)
+
+    def test_operator_opt_out_and_other_model_settings_are_kept(self):
+        self.config.write_text(
+            "providers:\n  hopscotch:\n    models:\n"
+            "      anthropic/claude-sonnet-5-5:\n        prompt_caching: false\n        context_length: 500000\n"
+            "      anthropic/claude-haiku-5-5:\n        prompt_caching: true\n")
+        result = self.boot(LLM_MODEL="anthropic/claude-sonnet-5-5")
+        self.assertEqual(self.caching(), {
+            "anthropic/claude-sonnet-5-5": {"prompt_caching": False, "context_length": 500000},
+            "anthropic/claude-haiku-5-5": {"prompt_caching": True},
+        })
+        self.assertIn("prompt caching off", result.stdout)
+
     def test_unparseable_config_is_never_rewritten(self):
         self.config.write_text("model: [unclosed\n")
         self.assertNotEqual(self.boot().returncode, 0)
